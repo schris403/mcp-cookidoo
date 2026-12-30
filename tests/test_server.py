@@ -299,15 +299,17 @@ async def test_service_reads_raw_steps(monkeypatch):
     assert "customer-recipe.full" in request.await_args.kwargs["headers"]["ACCEPT"]
 
 
-async def test_service_sends_settings_in_account_language():
+async def test_service_sends_settings_in_account_language(monkeypatch):
+    api = SimpleNamespace(create_custom_recipe=AsyncMock(), update_custom_recipe=AsyncMock())
     svc = CookidooService(CookidooSettings(email="a@b.c", password="x", language="fr-FR"))
+    monkeypatch.setattr(svc, "client", AsyncMock(return_value=api))
     recipe = CustomRecipe(name="Soupe", ingredients=["1 oignon"], steps=["Éplucher.", SAUTE])
-    payload = svc._custom_recipe_payload(recipe, tools=["TM6"])
+    await svc.create_custom_recipe(recipe)
+    await svc.update_custom_recipe("01ABC", recipe)
     expected = ["Éplucher.", to_instruction(Step(**SAUTE), "fr-FR")]
     assert expected[1].text == "Faire revenir l'oignon 3 min/120°C/vitesse 1."
-    assert payload["instructions"][0] == {"type": "STEP", "text": "Éplucher."}
-    assert payload["instructions"][1]["text"] == expected[1].text
-    assert payload["instructions"][1]["annotations"]
+    assert api.create_custom_recipe.await_args.args[0].instructions == expected
+    assert api.update_custom_recipe.await_args.args[1].instructions == expected
 
 
 @pytest.mark.parametrize(

@@ -13,16 +13,20 @@ on disk, write them with mode 0600 under the user's config directory, never in t
 """
 
 import asyncio
-import json
+import json as jsonlib
+import logging
 import os
 import re
 import time
+import traceback
 from dataclasses import dataclass, replace
 from datetime import date
+from http import HTTPStatus
+from json import JSONDecodeError
 from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 
-from aiohttp import ClientSession, ClientTimeout
+from aiohttp import ClientError, ClientResponseError, ClientSession, ClientTimeout
 from cookidoo_api import (
     Cookidoo,
     CookidooAdditionalItem,
@@ -30,6 +34,7 @@ from cookidoo_api import (
     CookidooAuthException,
     CookidooCollection,
     CookidooConfig,
+    CookidooCreateCustomRecipe,
     CookidooCustomRecipe,
     CookidooDevice,
     CookidooIngredientItem,
@@ -39,6 +44,7 @@ from cookidoo_api import (
     CookidooShoppingRecipe,
     CookidooShoppingRecipeDetails,
     CookidooSubscription,
+    CookidooUpdateCustomRecipe,
     CookidooUserInfo,
     ThermomixMachineType,
 )
@@ -53,12 +59,6 @@ from dotenv import load_dotenv
 from yarl import URL
 
 import recipe_images
-from custom_recipe_patch import (
-    format_http_error,
-    merge_patched_section,
-    section_differs,
-    split_custom_recipe_patch,
-)
 from devices import (
     BUILTIN_CATALOG,
     DEFAULT_DEVICE,
@@ -90,11 +90,6 @@ RETIRE_DELAY = 60  # seconds a replaced session stays open for calls still using
 MAX_RAW_JSON = 20 * 1024 * 1024  # bytes: a response for the backup larger than this is refused
 MAX_COLLECTION_PAGES = 100
 LOGIN_BACKOFF = 60  # seconds a refused automatic login is not retried (no account lockout)
-# A newly created stub can reject the first content PATCH for a couple of seconds.
-CREATE_SETTLE_S = 2.5
-CREATE_PATCH_ATTEMPTS = 4
-CREATE_PATCH_RETRY_S = 1.0
-PATCH_TIMEOUT = ClientTimeout(total=30)
 
 
 def pick_device(devices: list[str]) -> Device | None:
@@ -240,6 +235,152 @@ def parse_scalable_servings(html: str) -> list[int]:
     return sorted(sizes)
 
 
+# Fields Cookidoo accepts together in one custom-recipe PATCH: one group per section of its
+# web editor. A PATCH with fields from two groups gets a 400 ("Sorry, a problem has
+# occurred."), so the full payload cookidoo-api builds has to be split.
+# Ported from mwryan90/mcp-cookidoo (herp75/mcp-cookidoo#37), which followed
+# glennbech: https://github.com/alexandrepa/mcp-cookidoo/pull/16
+# Live measurement there: of all field pairs, only yield with the times is accepted together.
+PATCH_SECTIONS = (
+    ("name",),
+    ("tools",),
+    ("yield", "prepTime", "cookTime", "totalTime"),
+    ("ingredients",),  # before instructions, which refer to them
+    ("instructions",),
+    ("hints",),
+    ("image", "isImageOwnedByUser"),
+    ("workStatus",),
+    ("recipeMetadata",),
+)
+MAX_ERROR_BODY = 800
+_LOGGER = logging.getLogger(__name__)
+
+
+def patch_parts(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Split a custom-recipe payload into PATCHes Cookidoo accepts. Unknown fields go alone."""
+    known = {field for section in PATCH_SECTIONS for field in section}
+    sections = [*PATCH_SECTIONS, *((field,) for field in payload if field not in known)]
+    parts = [{f: payload[f] for f in section if f in payload} for section in sections]
+    # cookidoo-api sends image=None for "no change", so there is nothing to save
+    return [part for part in parts if part and not ("image" in part and part["image"] is None)]
+
+
+def http_failure(operation: str, status: int, body: str) -> str:
+    """A failed Cookidoo response, with a bounded body and no request headers."""
+    snippet = " ".join(body.split())
+    if len(snippet) > MAX_ERROR_BODY:
+        snippet = snippet[:MAX_ERROR_BODY] + "…"
+    text = f"{operation.capitalize()} failed: HTTP {status}"
+    return f"{text}: {snippet}" if snippet else text
+
+
+# Seconds between tries of the first PATCH. Cookidoo answers 400 for a second or two after a
+# recipe is created or copied, until it can be edited (measured 2026-12-23).
+NEW_RECIPE_DELAYS = (1, 2, 4)
+
+
+class SectionedCookidoo(Cookidoo):
+    """Cookidoo client that saves a custom recipe one editor section at a time."""
+
+    async def _request_json(
+        self,
+        method: str,
+        url: URL,
+        operation: str,
+        *,
+        params: dict[str, str] | None = None,
+        json: object | None = None,
+        headers: dict[str, str] | None = None,
+        accepted_statuses: tuple[HTTPStatus, ...] = (
+            HTTPStatus.OK,
+            HTTPStatus.NO_CONTENT,
+        ),
+        parse_response: bool = True,
+    ) -> object | None:
+        """Like Cookidoo._request_json, but a failed response keeps its status and body."""
+        await self._ensure_token()
+        merged_headers = {**self._api_headers, **(headers or {})}
+
+        try:
+            async with self._session.request(
+                method, url, headers=merged_headers, json=json, params=params
+            ) as r:
+                body = await r.text()
+                _LOGGER.debug("Response from %s [%s]: %s", url, r.status, body)
+
+                if r.status == HTTPStatus.UNAUTHORIZED:
+                    try:
+                        errmsg = jsonlib.loads(body) if body else {}
+                    except JSONDecodeError:
+                        _LOGGER.debug(
+                            "Exception: Cannot parse request response:\n %s",
+                            traceback.format_exc(),
+                        )
+                    else:
+                        _LOGGER.debug(
+                            "Exception: Cannot %s: %s",
+                            operation,
+                            errmsg.get("error_description", "") if isinstance(errmsg, dict) else "",
+                        )
+                    self._raise_auth_exception(operation)
+
+                if r.status not in accepted_statuses:
+                    try:
+                        r.raise_for_status()
+                    except ClientResponseError as error:
+                        raise CookidooRequestException(
+                            http_failure(operation, r.status, redact(body))
+                        ) from error
+
+                if r.status == HTTPStatus.NO_CONTENT:
+                    return None
+                if not parse_response:
+                    return None
+                try:
+                    result: object = jsonlib.loads(body) if body else None
+                except JSONDecodeError as e:
+                    _LOGGER.debug(
+                        "Exception: Cannot parse %s response:\n%s",
+                        operation,
+                        traceback.format_exc(),
+                    )
+                    raise CookidooParseException(
+                        f"{operation.capitalize()} failed during parsing of request response."
+                    ) from e
+                else:
+                    return result
+
+        except (
+            CookidooAuthException,
+            CookidooRequestException,
+            CookidooParseException,
+        ):
+            raise
+        except TimeoutError as e:
+            _LOGGER.debug("Exception: Cannot %s:\n%s", operation, traceback.format_exc())
+            raise CookidooRequestException(
+                f"{operation.capitalize()} failed due to connection timeout."
+            ) from e
+        except ClientError as e:
+            _LOGGER.debug("Exception: Cannot %s:\n%s", operation, traceback.format_exc())
+            raise CookidooRequestException(
+                f"{operation.capitalize()} failed due to request exception."
+            ) from e
+
+    async def _patch_custom_recipe(self, recipe_id: str, payload: Any, operation: str) -> None:
+        delays = list(NEW_RECIPE_DELAYS)
+        for part in patch_parts(payload):
+            while True:
+                try:
+                    await super()._patch_custom_recipe(recipe_id, cast(Any, part), operation)
+                    break
+                except CookidooRequestException as error:
+                    if getattr(error.__cause__, "status", None) != 400 or not delays:
+                        raise
+                    await asyncio.sleep(delays.pop(0))
+            delays = []  # one part was accepted, so a later 400 is about the content
+
+
 class CookidooService:
     """Service class for managing Cookidoo API interactions."""
 
@@ -253,7 +394,6 @@ class CookidooService:
         self._catalog_ttl = CATALOG_TTL
         self._retiring: dict[asyncio.Task, ClientSession] = {}
         self._login_refused: tuple[float, CookidooAuthException] | None = None
-        self._fresh_custom_recipes: set[str] = set()
 
     async def login(self) -> Cookidoo:
         """
@@ -282,7 +422,7 @@ class CookidooService:
 
         session = new_session()
         try:
-            client = Cookidoo(
+            client = SectionedCookidoo(
                 session=session,
                 cfg=CookidooConfig(
                     email=self.settings.email,
@@ -303,7 +443,6 @@ class CookidooService:
             raise
 
         old, self._session, self._api_client = self._session, session, client
-        self._install_sectioned_patch(client)
         self._login_refused = None
         if old is not None:
             # Calls that started before the re-login may still be using the old session
@@ -341,7 +480,6 @@ class CookidooService:
         others were using ("Session is closed").
         """
         if (client := self._api_client) is not None and not client._is_token_expiring():
-            self._install_sectioned_patch(client)
             return client
         async with self._lock:
             if self._api_client is None:
@@ -352,7 +490,6 @@ class CookidooService:
                 await self._api_client._ensure_token()
             except CookidooAuthException:
                 return await self._automatic_login()
-            self._install_sectioned_patch(self._api_client)
             return self._api_client
 
     async def _close_session(self) -> None:
@@ -434,175 +571,45 @@ class CookidooService:
         ]
         return recipe, list(steps)
 
-    def _install_sectioned_patch(self, api: Cookidoo) -> None:
-        """Send custom-recipe PATCHes as the editor does: one section per request."""
-        if getattr(api, "_mcp_sectioned_patch", False):
-            return
-        if not hasattr(api, "_patch_custom_recipe"):
-            return
-
-        async def patched(recipe_id: str, payload: dict, operation: str) -> None:
-            await self._patch_custom_recipe_sections(recipe_id, payload, operation)
-
-        api._patch_custom_recipe = patched  # type: ignore[method-assign]
-        api._mcp_sectioned_patch = True  # type: ignore[attr-defined]
-
-    def _custom_recipe_payload(
-        self,
-        recipe: CustomRecipe,
-        *,
-        tools: list,
-        image: str | None = None,
-        image_owned_by_user: bool = False,
-        work_status: str = "PRIVATE",
-        unit_text: str = "portion",
-        requires_annotations_check: bool = False,
-    ) -> Any:
-        return Cookidoo._build_custom_recipe_payload(
-            name=recipe.name,
-            ingredients=recipe.ingredients,
-            steps=[to_instruction(step, self.settings.language) for step in recipe.steps],
-            servings=recipe.servings,
-            active_time=recipe.prep_time * 60,
-            total_time=recipe.total_time * 60,
-            hints=recipe.hints or [],
-            machine_types=tools,
-            unit_text=unit_text,
-            image=image,
-            image_owned_by_user=image_owned_by_user,
-            work_status=work_status,
-            requires_annotations_check=requires_annotations_check,
-        )
-
-    async def _raw_custom_recipe(self, api: Cookidoo, recipe_id: str) -> dict[str, Any] | None:
-        """The custom recipe JSON Cookidoo currently stores, or None if it cannot be read."""
-        try:
-            await api._ensure_endpoints()
-            url = api.api_endpoint / api._path("customer-recipes:recipe-details").format(
-                **api.localization.__dict__, id=recipe_id
-            )
-            result: Any = await api._request_json(
-                "get", url, "loading custom recipe", headers={"ACCEPT": CUSTOM_RECIPES_PATH_ACCEPT}
-            )
-        except CookidooAuthException:
-            raise
-        except Exception:
-            return None
-        return result if isinstance(result, dict) else None
-
-    async def _patch_custom_recipe_sections(
-        self, recipe_id: str, payload: dict, operation: str
-    ) -> None:
-        """PATCH one editor section at a time, skipping sections that are already stored."""
-        api = await self.client()
-        existing = await self._raw_custom_recipe(api, recipe_id)
-        for section in split_custom_recipe_patch(payload):
-            if not section_differs(section, existing):
-                continue
-            await self._send_custom_recipe_patch(api, recipe_id, section, operation)
-            if existing is not None:
-                existing = merge_patched_section(existing, section)
-
-    async def _send_custom_recipe_patch(
-        self, api: Cookidoo, recipe_id: str, section: dict, operation: str
-    ) -> None:
-        """PATCH one section and raise with Cookidoo's status and body on failure."""
-        assert self._session is not None
-        await api._ensure_endpoints()
-        await api._ensure_token()
-        url = api.api_endpoint / api._path("customer-recipes:recipe-details").format(
-            **api.localization.__dict__, id=recipe_id
-        )
-        headers = {
-            **api._api_headers,
-            "ACCEPT": "application/json",
-            "CONTENT-TYPE": "application/json",
-        }
-        attempts = CREATE_PATCH_ATTEMPTS if recipe_id in self._fresh_custom_recipes else 1
-        last_error: CookidooRequestException | None = None
-        for attempt in range(attempts):
-            async with self._session.patch(
-                url,
-                json=section,
-                headers=headers,
-                timeout=PATCH_TIMEOUT,
-                allow_redirects=False,
-            ) as response:
-                body = await response.text()
-                if response.status == 401:
-                    raise CookidooAuthException(
-                        f"{operation.capitalize()} failed due to authorization failure, "
-                        "the authorization token is invalid or expired."
-                    )
-                if response.status in (200, 204):
-                    return
-                last_error = CookidooRequestException(
-                    format_http_error(operation.capitalize(), response.status, redact(body))
-                )
-            if (
-                last_error is not None
-                and "HTTP 400" in str(last_error)
-                and recipe_id in self._fresh_custom_recipes
-                and attempt + 1 < attempts
-            ):
-                await asyncio.sleep(CREATE_PATCH_RETRY_S)
-                continue
-            break
-        assert last_error is not None
-        raise last_error
-
     async def create_custom_recipe(
         self, recipe: CustomRecipe, device: Device = DEFAULT_DEVICE
     ) -> CookidooCustomRecipe:
         """Create a brand new custom recipe on the user's account, for the given device."""
         api = await self.client()
-        payload = self._custom_recipe_payload(recipe, tools=[ThermomixMachineType(device)])
-        await api._ensure_endpoints()
-        url_create = api.api_endpoint / api._path("customer-recipes:recipe-create").format(
-            **api.localization.__dict__
+        return await api.create_custom_recipe(
+            CookidooCreateCustomRecipe(
+                name=recipe.name,
+                ingredients=recipe.ingredients,
+                instructions=[
+                    to_instruction(step, self.settings.language) for step in recipe.steps
+                ],
+                serving_size=recipe.servings,
+                active_time=recipe.prep_time * 60,
+                total_time=recipe.total_time * 60,
+                tools=[ThermomixMachineType(device)],
+                hints=recipe.hints or [],
+            )
         )
-        created = await api._request_json(
-            "post",
-            url_create,
-            "create custom recipe",
-            json={"recipeName": recipe.name},
-            headers={"CONTENT-TYPE": "application/json"},
-        )
-        if not isinstance(created, dict):
-            raise CookidooParseException("No recipe ID returned from creation.")
-        recipe_id = created.get("recipeId")
-        if not isinstance(recipe_id, str) or not recipe_id:
-            raise CookidooParseException("No recipe ID returned from creation.")
-
-        self._fresh_custom_recipes.add(recipe_id)
-        try:
-            if CREATE_SETTLE_S:
-                await asyncio.sleep(CREATE_SETTLE_S)
-            await self._patch_custom_recipe_sections(recipe_id, payload, "update custom recipe")
-            return await api.get_custom_recipe(recipe_id)
-        except Exception as error:
-            error.add_note(f"Orphaned custom recipe stub id: {recipe_id}")
-            raise
-        finally:
-            self._fresh_custom_recipes.discard(recipe_id)
 
     async def update_custom_recipe(
         self, recipe_id: str, recipe: CustomRecipe
     ) -> CookidooCustomRecipe:
         """Replace the content of an existing custom recipe."""
         api = await self.client()
-        existing = await api.get_custom_recipe(recipe_id)
-        payload = self._custom_recipe_payload(
-            recipe,
-            tools=list(existing.tools),
-            image=existing.image,
-            image_owned_by_user=existing.image_owned_by_user,
-            work_status=existing.work_status,
-            unit_text=existing.unit_text,
-            requires_annotations_check=existing.requires_annotations_check,
+        return await api.update_custom_recipe(
+            recipe_id,
+            CookidooUpdateCustomRecipe(
+                name=recipe.name,
+                ingredients=recipe.ingredients,
+                instructions=[
+                    to_instruction(step, self.settings.language) for step in recipe.steps
+                ],
+                serving_size=recipe.servings,
+                active_time=recipe.prep_time * 60,
+                total_time=recipe.total_time * 60,
+                hints=recipe.hints or [],
+            ),
         )
-        await self._patch_custom_recipe_sections(recipe_id, payload, "update custom recipe")
-        return await api.get_custom_recipe(recipe_id)
 
     async def delete_custom_recipe(self, recipe_id: str) -> None:
         api = await self.client()
@@ -797,7 +804,7 @@ class CookidooService:
                 body += chunk
                 if len(body) > MAX_RAW_JSON:
                     raise CookidooRequestException("response too large")
-            return json.loads(body), response.headers.get("ETag")
+            return jsonlib.loads(body), response.headers.get("ETag")
 
     async def own_recipes_raw(
         self, etag: str | None = None
