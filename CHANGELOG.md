@@ -12,6 +12,9 @@
   [alexandrepa/mcp-cookidoo#16](https://github.com/alexandrepa/mcp-cookidoo/pull/16)
 - A failed Cookidoo response is reported with its HTTP status and body, so a later
   rejection is diagnosable. Secrets in that text are still redacted
+- Follow-up to the first sectioned-save merge: `update_custom_recipe` still goes through
+  cookidoo-api's update, then one PATCH per editor section, so an existing recipe that
+  already saves stays on that path
 
 ## [2.3.1] - 2026-12-05
 

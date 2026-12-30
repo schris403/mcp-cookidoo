@@ -54,6 +54,15 @@ def test_no_image_is_not_sent():
     assert not any("image" in p for p in patch_parts(payload()))
 
 
+async def test_existing_recipe_update_sends_each_section_once(client):
+    """An existing recipe that already accepts edits is not retried or rewritten."""
+    with patch.object(Cookidoo, "_patch_custom_recipe", AsyncMock()) as send:
+        parts = patch_parts(payload())
+        await client._patch_custom_recipe("01ABC", payload(), "update custom recipe")
+    assert [c.args[1] for c in send.await_args_list] == parts
+    assert send.await_count == len(parts)
+
+
 async def test_new_recipe_is_retried_until_it_can_be_edited(client):
     with patch.object(Cookidoo, "_patch_custom_recipe", AsyncMock()) as send:
         parts = patch_parts(payload())
