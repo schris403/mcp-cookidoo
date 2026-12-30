@@ -26,6 +26,13 @@ vitaliemiron/cookidoo-mcp (Apache License 2.0)
   update) in recipe_images.py, modified as described in that file's header; and the
   add-then-remove-with-rollback approach of move_in_meal_plan.
 
+mwryan90/mcp-cookidoo (MIT), herp75/mcp-cookidoo#37
+  https://github.com/herp75/mcp-cookidoo/pull/37
+  Used: sectioned custom-recipe PATCH (`PATCH_SECTIONS`, `patch_parts`,
+  `SectionedCookidoo`) in cookidoo_service.py, following glennbech's
+  alexandrepa/mcp-cookidoo#16. Adapted to keep Cookidoo's HTTP status and
+  response body on a failed request.
+
 Projects used for reference only (no code copied)
 -------------------------------------------------
 - sisques-labs/cookidoo-mcp (GPL-3.0): feature checklist only.
