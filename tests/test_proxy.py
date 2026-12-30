@@ -167,7 +167,7 @@ def test_network_cause_shows_only_class_and_host():
     error.__cause__ = ClientResponseError(info, (), status=502, message=f"bad {EMAIL}")
     assert network_cause(error) == "ClientResponseError to cookidoo.ch:443"
     message = str(tool_error("Search failed", error))
-    assert message == "Search failed: wrapped (ClientResponseError to cookidoo.ch:443)"
+    assert message == "Search failed: wrapped (HTTP 502; ClientResponseError to cookidoo.ch:443)"
 
 
 def test_errors_without_a_network_cause_are_unchanged():

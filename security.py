@@ -126,12 +126,30 @@ def network_cause(error: BaseException) -> str | None:
     return None
 
 
+def response_status(error: BaseException) -> int | None:
+    """HTTP status of a failed Cookidoo response, if the exception chain carries one."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        status = getattr(current, "status", None)
+        if isinstance(current, ClientResponseError) and isinstance(status, int):
+            return status
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def tool_error(message: str, error: BaseException) -> ToolError:
     """A ToolError for a failed Cookidoo call, with secrets removed from the message."""
     text = f"{message}: {error}"
+    extras: list[str] = []
+    if (status := response_status(error)) is not None and f"HTTP {status}" not in text:
+        extras.append(f"HTTP {status}")
     if cause := network_cause(error):
-        text += f" ({cause})"
+        extras.append(cause)
         _log.warning("%s: %s", message, cause)
+    if extras:
+        text += f" ({'; '.join(extras)})"
     return ToolError(redact(text))
 
 

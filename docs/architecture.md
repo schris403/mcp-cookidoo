@@ -14,6 +14,7 @@ short text for the model. Everything that talks to Cookidoo goes through the ser
 | `cookidoo_service.py` | `CookidooSettings` (from the environment), `CookidooService`: login and session, one method per Cookidoo operation, device resolution, the mode catalog |
 | `schemas.py` | Pydantic models of the recipe JSON: `CustomRecipe`, `Step`, the settings per mode |
 | `guided.py` | Steps ↔ Cookidoo annotations: writes settings into the step text (en/fr/de) and back (`to_instruction`, `from_raw`) |
+| `custom_recipe_patch.py` | Splits a custom-recipe PATCH into the editor's one-section-per-request bodies |
 | `devices.py` | TM5/TM6/TM7 limits (`MODE_RULES`), `check_steps`, `ModeCatalog`, the editor-page parser |
 | `recipe_images.py` | Image path allowlist, validation and re-encoding, the signed Cloudinary upload |
 | `security.py` | Secret redaction (logs and errors), ID validation, HTTP bearer-token middleware, bind checks |
@@ -28,8 +29,9 @@ short text for the model. Everything that talks to Cookidoo goes through the ser
   so every tool runs through the real MCP protocol against in-memory data.
 - Service methods return the library's dataclasses; formatting stays in the tools.
 - Errors: tools catch exceptions and raise `tool_error(message, e)`, a `ToolError` whose
-  text went through `redact()`. Input problems are a plain `ToolError` with a hint on what
-  to do instead.
+  text went through `redact()`. Failed HTTP responses include the status code; custom-recipe
+  PATCH failures also include Cookidoo's response body. Input problems are a plain
+  `ToolError` with a hint on what to do instead.
 - Text from Cookidoo (names, steps, notes) is untrusted: it is passed through `one_line()`
   where it sits in a line of tool output, and the server instructions tell the model to
   treat it as data.
@@ -56,7 +58,8 @@ generate_recipe_structure / upload_custom_recipe / update_custom_recipe
        │                                     else BUILTIN_CATALOG (it only restricts)
        ├─ check_steps (devices.py)           limits per mode and device
        └─ to_instruction (guided.py)         rendered as for the upload
-  └─ create/update (cookidoo_service.py)     annotations sent to Cookidoo
+  └─ create/update (cookidoo_service.py)     annotations sent to Cookidoo, one PATCH
+                                             section at a time (`custom_recipe_patch.py`)
 ```
 
 `get_custom_recipe` goes the other way with `from_raw`, leniently: recipes already on

@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+- Saving a custom recipe (`upload_custom_recipe`, `update_custom_recipe`) failed with
+  `Update custom recipe failed due to request exception`. Cookidoo now accepts a PATCH
+  of `/created-recipes/{language}/{id}` only when the body holds one editor section
+  (`name`, `ingredients`, `instructions`, …), matching the website. cookidoo-api still
+  sent every field in one request, so the create stub succeeded and the follow-up PATCH
+  did not. The server now sends one section per PATCH and skips sections that are
+  already stored
+- A failed Cookidoo response is reported with its HTTP status and body, so a later
+  rejection is diagnosable. Secrets in that text are still redacted
+
 ## [2.3.1] - 2026-12-05
 
 ### Fixed
